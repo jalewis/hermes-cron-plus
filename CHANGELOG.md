@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Entity backfill can record an explicit skip without calling a tool when the selector embedded every selected source in full. The runner checks the receipt, the absence of writes and each source revision before recording completion. Other lanes retain the zero-call safeguard.
+
 ## [v0.2.0] — 2026-10-21
 
 Folds in the changes OKEngine had been carrying as patches on top of v0.1.2. Requires Python 3.11 or later. Tested with Hermes-Agent v2026.9.14, which OKEngine v0.15.x runs this exact code on.

@@ -988,3 +988,47 @@ def test_a_gate_skipped_run_still_verifies_writes_it_did_make(tmp_path):
            "_okengine_executed_writes": [{"path": "wiki/predictions/p1.md"}]}
     verified = r.verify_run_completion(job, datetime(2026, 9, 2, tzinfo=timezone.utc), tmp_path)
     assert verified and verified[0]["path"] == "predictions/p1.md"
+
+
+@pytest.mark.parametrize("case", [
+    "complete", "composed", "legacy", "partial", "changed", "wrong-lane",
+    "wrong-selector", "write", "claim", "missing-reason", "narrated", "duplicate",
+])
+def test_zero_call_entity_skip_requires_full_current_evidence(tmp_path, case):
+    wiki = tmp_path / "wiki"
+    source = wiki / "sources/paper.md"
+    source.parent.mkdir(parents=True)
+    source.write_text("# Theoretical research\nAn abstract proof.\n")
+    key = "paper.md|sha256:" + hashlib.sha256(source.read_bytes()).hexdigest()
+    manifest = tmp_path / "selected.json"
+    selected = selection([key])
+    if case != "legacy":
+        selected["embedded_sources"] = [] if case == "partial" else [key]
+    manifest.write_text(json.dumps(selected))
+    if case == "changed":
+        source.write_text("A vendor is now named.")
+    lane = {"composed": "entity-backfill@domain", "wrong-lane": "raw-backfill"}
+    task = dict(job(), name=lane.get(case, "entity-backfill"),
+                script="other.py" if case == "wrong-selector" else "select_entity_candidates.py",
+                selection_manifest=str(manifest), _okengine_executed_tool_calls=0)
+    item = {"key": key, "disposition": "skipped", "reason": "No named entities in the proof."}
+    if case == "missing-reason":
+        del item["reason"]
+    if case == "write":
+        item["writes"] = [{"path": "wiki/entities/unverified.md"}]
+    if case == "claim":
+        item["disposition"] = "accepted"
+    if case == "duplicate":
+        item["disposition"] = "duplicate"
+    data = {k: selected[k] for k in ("input_digest", "lane_id", "contract_digest")}
+    data.update(api=1, items=[item])
+    response = "```okengine-receipt\n" + json.dumps(data) + "\n```"
+    if case == "narrated":
+        response = "<tool_call>write()</tool_call>\n" + response
+    _, result = r.verify_response(task, response, wiki)
+    allowed = case in {"complete", "composed"}
+    assert result["valid"] is allowed, result
+    ledger = tmp_path / "selected.completed.json"
+    assert ledger.exists() is allowed
+    if allowed:
+        assert json.loads(ledger.read_text())[key]["disposition"] == "skipped"

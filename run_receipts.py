@@ -266,7 +266,8 @@ def load_selection(path: Path) -> dict:
         raise ReceiptError("selection manifest selected must be a list of item keys")
     if len(keys) != len(set(keys)):
         raise ReceiptError("selection manifest contains duplicate item keys")
-    return {"selected": keys, "input_digest": value.get("input_digest") or digest_items(keys),
+    return {"selected": keys, "embedded_sources": value.get("embedded_sources"),
+            "input_digest": value.get("input_digest") or digest_items(keys),
             "lane_id": value.get("lane_id"), "contract_digest": value.get("contract_digest")}
 
 
@@ -712,6 +713,44 @@ def synthesize_receipt(job: dict, selection: dict, wiki: Path) -> dict | None:
             "items": items}
 
 
+def _verified_entity_skips(job: dict, selection: dict, receipt: dict, wiki: Path) -> bool:
+    """Allow a no-write decision only for evidence the selector embedded in full.
+
+    The runner has already verified receipt identity and exact item coverage.
+    Recheck the current bytes so a moved or edited source remains pending.
+    """
+    keys = selection["selected"]
+    if (not job.get("id") or not job.get("output_contract_digest")
+            or job["_okengine_executed_tool_calls"] != 0
+            or str(job.get("name")).partition("@")[0] != "entity-backfill"
+            or job.get("script") != "select_entity_candidates.py"
+            or job.get("_okengine_executed_writes")
+            or selection["embedded_sources"] != keys
+            or selection["input_digest"] != digest_items(keys)):
+        return False
+    if receipt.keys() != {"api", "lane_id", "contract_digest", "input_digest", "items"}:
+        return False
+    root = wiki / "sources"
+    for item in receipt["items"]:
+        reason = item.get("reason")
+        if (item.keys() - {"key", "disposition", "reason", "writes"}
+                or item["disposition"] != "skipped" or item.get("writes", []) != []
+                or not isinstance(reason, str) or not reason.strip()
+                or reason.strip() == "<required unless accepted>"
+                or detect_narrated_tool_calls(reason)):
+            return False
+        rel, _, digest = item["key"].rpartition("|sha256:")
+        try:
+            path = (root / rel).resolve()
+            if not path.is_relative_to(root.resolve()) or not path.is_file():
+                return False
+            if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+                return False
+        except (OSError, RuntimeError, ValueError):
+            return False
+    return True
+
+
 def verify_response(job: dict, response: str, wiki: Path) -> tuple[dict, dict]:
     manifest = job.get("selection_manifest")
     if not isinstance(manifest, str) or not manifest:
@@ -765,6 +804,10 @@ def verify_response(job: dict, response: str, wiki: Path) -> tuple[dict, dict]:
     narrated = ([] if _has_positive_execution_telemetry(job)
                 else detect_narrated_tool_calls(response))
     unexecuted = detect_no_executed_tool_calls(job, selection)
+    # A complete entity digest can support an explicit no-write decision (#1115).
+    if (unexecuted and not narrated and result["valid"] and source == "canonical"
+            and _verified_entity_skips(job, selection, receipt, wiki)):
+        unexecuted = []
     if narrated or unexecuted:
         result["errors"] = list(result.get("errors") or []) + narrated + unexecuted
         result["valid"] = False
