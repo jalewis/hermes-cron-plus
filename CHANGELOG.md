@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Provider mode for stock Hermes 1.0+.** Stock Hermes 0.22 and later runs agent cron jobs only through its gateway, which looks them up in its own store. With `cron.provider: cron-plus`, cron-plus now registers as a Hermes cron scheduler provider (`provider.py`) and ticks that native store. Hermes claims, runs and delivers each job. Due jobs fire concurrently on their own threads. `after:` freshness and per-model slots are admission gates applied before Hermes' claim. A held job stays due, creates no execution record, and is retried every tick, including fires from Hermes' misfire catch-up, the dashboard and the control socket. A manual or forced run skips `after:` but still needs a model slot. The runner's subprocess, run records and receipts, hard run timeout, slug identity guard, per-job `env` and DST fold are not available in provider mode. See README, "Hermes compatibility".
+- **Runner and provider never fire together.** While `cron.provider` is `cron-plus` on a runtime with the provider seam, the runner ticker does not start and every runner tick refuses to fire. In addition, the provider holds `cron-plus/.fire-owner.lock` exclusively and each runner tick takes it shared, so a process that read an older config cannot fire beside the provider (`fire_mode.py`). On a runtime before 1.0, `cron.provider: cron-plus` logs that provider mode is unavailable and the runner keeps firing.
+- **`cron-plus migrate-native`.** One-way import of `cron-plus/jobs.json` into Hermes' native store, dry run by default (`--apply` to write, `--name` to pick jobs). It is idempotent by cron-plus job id, finishes an interrupted import, refuses ambiguous names and schedules the native store cannot hold, lists the fields provider mode does not carry, pins cron jobs to the zone their fields were read in, and never changes the cron-plus store. `--apply` refuses unless provider mode is configured.
+- The runner's `HermesRunModeUnsupported` message now points to provider mode.
+- `model_slots.try_acquire_slot` takes a slot without waiting, using the same lock files as the runner's `model_slot`.
+
 - Entity backfill can record an explicit skip without calling a tool when the selector embedded every selected source in full. The runner checks the receipt, the absence of writes and each source revision before recording completion. Other lanes retain the zero-call safeguard.
 
 ## [v0.2.0] — 2026-10-21

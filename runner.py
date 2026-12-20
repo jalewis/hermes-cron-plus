@@ -211,7 +211,9 @@ def _run_via_hermes(job: dict) -> tuple[bool, str, str, str | None]:
     if not job.get("no_agent") and _hermes_routes_agent_jobs_to_gateway():
         raise HermesRunModeUnsupported(
             "this Hermes runs agent cron jobs only in its gateway, which cannot find cron-plus "
-            "jobs; it needs the run_in_process opt-in (OKEngine carried patch, okengine#1164)")
+            "jobs; it needs the run_in_process opt-in (OKEngine carried patch, okengine#1164), "
+            "or use provider mode: set cron.provider: cron-plus and import the jobs with "
+            "`cron-plus migrate-native` (README, Hermes compatibility)")
     return run_job(job)
 
 
