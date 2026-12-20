@@ -25,9 +25,11 @@ if __name__ == "__main__":
 
 try:
     from . import jobs as jobs_mod  # type: ignore[import]
+    from . import native_migrate  # type: ignore[import]
     from . import scheduler as scheduler_mod  # type: ignore[import]
 except ImportError:
     import jobs as jobs_mod  # type: ignore[import]
+    import native_migrate  # type: ignore[import]
     import scheduler as scheduler_mod  # type: ignore[import]
 
 
@@ -222,6 +224,12 @@ def _setup_argparse(subparser: argparse.ArgumentParser) -> None:
     p_tick = subs.add_parser("tick", help="Manually fire one scheduler tick (testing)")
     p_tick.set_defaults(func=_cmd_tick)
 
+    p_native = subs.add_parser(
+        "migrate-native",
+        help="Import cron-plus jobs into Hermes' native store for provider mode (dry run by default)")
+    native_migrate.add_arguments(p_native)
+    p_native.set_defaults(func=native_migrate.run)
+
     p_create = subs.add_parser("create", help="Create a new job")
     p_create.add_argument("schedule",
         help="Cron expr ('0 10 * * 0'), interval ('30m', '2h'), or 'once:<ISO timestamp>'")
@@ -242,7 +250,7 @@ def _handler(args: argparse.Namespace) -> int:
     func = getattr(args, "func", None)
     if func is None:
         # No subcommand → show help
-        print("Usage: hermes cron-plus <list|show|run|pause|resume|rm|tick|create>")
+        print("Usage: hermes cron-plus <list|show|run|pause|resume|rm|tick|create|migrate-native>")
         print("Run with --help on any subcommand for details.")
         return 1
     return func(args)

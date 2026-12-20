@@ -14,6 +14,7 @@ Without one the module is skipped with that reason; it never passes vacuously.
 from __future__ import annotations
 
 import importlib
+import json
 import os
 import sys
 import threading
@@ -438,3 +439,103 @@ def test_legacy_ticker_thread_not_started_in_provider_mode(configured, monkeypat
     monkeypatch.setattr(threading.Thread, "start", started)
     pkg._start_ticker_thread()
     assert started.call_count == 0, "legacy ticker started although cron.provider is cron-plus"
+
+
+# ── migration ─────────────────────────────────────────────────────────────────
+
+
+def _legacy_store(home: Path, jobs: list[dict]) -> Path:
+    path = home / "cron-plus" / "jobs.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"jobs": jobs}, indent=2))
+    return path
+
+
+LEGACY_JOBS = [
+    {"id": "aaa111", "name": "ingest", "enabled": True, "no_agent": True, "script": "ingest.py",
+     "workdir": "/tmp", "schedule": {"kind": "cron", "expr": "30 1 * * *"}, "deliver": "local",
+     "env": {"X": "1"}, "next_run_at": PAST},
+    {"id": "bbb222", "name": "synthesize", "enabled": True, "prompt": "Write the digest",
+     "schedule": {"kind": "interval", "interval_s": 1800}, "after": ["ingest"],
+     "model_concurrency": 2},
+    {"id": "ccc333", "name": "parked", "enabled": False, "prompt": "Off for now",
+     "schedule": {"kind": "cron", "expr": "0 6 * * 1"}},
+]
+
+
+def _migrate(argv: list[str], capsys):
+    native_migrate = importlib.import_module("native_migrate")
+    parser = __import__("argparse").ArgumentParser()
+    native_migrate.add_arguments(parser)
+    code = native_migrate.run(parser.parse_args(argv))
+    return code, capsys.readouterr().out
+
+
+def test_migration_dry_run_writes_nothing(configured, capsys, monkeypatch):
+    monkeypatch.setenv("CRON_TZ", "America/New_York")
+    store = _legacy_store(configured, LEGACY_JOBS)
+    before = store.read_bytes()
+    code, out = _migrate([], capsys)
+    assert code == 0
+    assert native.load_jobs() == []
+    assert "3 would create" in out and "not carried in provider mode: env" in out
+    assert store.read_bytes() == before
+
+
+def test_migration_apply_then_idempotent_rerun(configured, capsys, monkeypatch):
+    monkeypatch.setenv("CRON_TZ", "America/New_York")
+    store = _legacy_store(configured, LEGACY_JOBS)
+    before = store.read_bytes()
+    code, out = _migrate(["--apply"], capsys)
+    assert code == 0, out
+    by_name = {j["name"]: j for j in native.load_jobs()}
+    assert set(by_name) == {"ingest", "synthesize", "parked"}
+    ingest, synth, parked = by_name["ingest"], by_name["synthesize"], by_name["parked"]
+    assert ingest["timezone"] == "America/New_York" and ingest["no_agent"] is True
+    assert ingest["enabled"] is True and ingest["next_run_at"]
+    assert ingest["cron_plus"]["source_id"] == "aaa111"
+    assert "model_concurrency" not in ingest["cron_plus"]  # no_agent jobs take no model slot
+    assert synth["schedule"]["minutes"] == 30
+    assert synth["cron_plus"]["after"] == ["ingest"]
+    assert synth["cron_plus"]["model_concurrency"] == 2
+    assert parked["enabled"] is False
+    assert parked["cron_plus"]["model_concurrency"] == 1  # the legacy default, made explicit
+    assert store.read_bytes() == before, "the cron-plus store must not change"
+
+    code, out = _migrate(["--apply"], capsys)
+    assert code == 0
+    assert len(native.load_jobs()) == 3, "a re-run created duplicates"
+    assert "0 to create, 0 to finish, 3 already imported, 0 refused" in out
+
+
+def test_migration_refuses_ambiguous_names(configured, capsys):
+    _legacy_store(configured, [
+        {"id": "d1", "name": "twin", "prompt": "a", "schedule": {"kind": "interval", "interval_s": 600}},
+        {"id": "d2", "name": "twin", "prompt": "b", "schedule": {"kind": "interval", "interval_s": 600}},
+        {"id": "d3", "name": "taken", "prompt": "c", "schedule": {"kind": "interval", "interval_s": 600}},
+    ])
+    native.create_job("someone else's job", "every 10m", name="taken")
+    code, out = _migrate(["--apply"], capsys)
+    assert code == 1, "a refusal must fail the command"
+    assert [j["name"] for j in native.load_jobs()] == ["taken"]
+    assert out.count("(ambiguous)") == 2 and "already used by native job" in out
+
+
+def test_migration_apply_refused_outside_provider_mode(home, capsys):
+    _write_config(home, None)
+    _legacy_store(home, LEGACY_JOBS[:1])
+    code, out = _migrate(["--apply"], capsys)
+    assert code == 1 and "Refusing to apply" in out
+    assert native.load_jobs() == []
+
+
+def test_migration_finishes_an_interrupted_import(configured, capsys):
+    native_migrate = importlib.import_module("native_migrate")
+    _legacy_store(configured, LEGACY_JOBS[1:2])
+    # The process died after create_job, before the metadata and the resume.
+    native.create_job("Write the digest", "every 30m", name="synthesize", paused=True,
+                      paused_reason=native_migrate.IMPORT_PAUSE_REASON)
+    code, out = _migrate(["--apply"], capsys)
+    assert code == 0 and "import was interrupted" in out
+    (job,) = native.load_jobs()
+    assert job["enabled"] is True and job["cron_plus"]["source_id"] == "bbb222"
