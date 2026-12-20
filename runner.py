@@ -173,11 +173,45 @@ def _deliver_via_upstream(job: dict, content: str) -> Optional[str]:
         return f"upstream _deliver_result raised {type(e).__name__}: {e}"
 
 
+GATEWAY_ROUTING_MODULE = "cron.scheduler_authority"
+
+
+class HermesRunModeUnsupported(RuntimeError):
+    """This Hermes would send the job to its gateway, which cannot find cron-plus jobs."""
+
+
+def _hermes_routes_agent_jobs_to_gateway() -> bool:
+    """Hermes 0.22+ submits every agent job to the gateway by id (cron.scheduler_authority)."""
+    import importlib.util
+
+    try:
+        return importlib.util.find_spec(GATEWAY_ROUTING_MODULE) is not None
+    except (ImportError, ValueError):
+        return False
+
+
 def _run_via_hermes(job: dict) -> tuple[bool, str, str, str | None]:
     """Invoke Hermes' built-in cron.scheduler.run_job() — it handles the
     wake-gate, prompt building, agent run, and session persistence.
-    We just get back the output."""
+    We just get back the output.
+
+    Hermes 0.22+ hands every agent job to the gateway by job id, and the gateway
+    looks the id up in Hermes' own store, where cron-plus jobs do not exist, so
+    every agent run would fail as not_found. A runtime that carries the
+    `run_in_process` opt-in (OKEngine patch, okengine#1164) keeps the turn in
+    this runner process, where cron-plus's timeout, model slots and receipt
+    checks apply to it. Without the opt-in on such a runtime, fail the agent
+    job loudly instead of sending it to a gateway that cannot run it.
+    """
+    import inspect
+
     from cron.scheduler import run_job  # type: ignore[import]
+    if "run_in_process" in inspect.signature(run_job).parameters:
+        return run_job(job, run_in_process=True)
+    if not job.get("no_agent") and _hermes_routes_agent_jobs_to_gateway():
+        raise HermesRunModeUnsupported(
+            "this Hermes runs agent cron jobs only in its gateway, which cannot find cron-plus "
+            "jobs; it needs the run_in_process opt-in (OKEngine carried patch, okengine#1164)")
     return run_job(job)
 
 
