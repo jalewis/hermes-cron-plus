@@ -47,6 +47,16 @@ def _start_ticker_thread() -> None:
             _TICKER_STARTED = True
             return
 
+        from . import fire_mode, jobs
+        refusal = fire_mode.legacy_ticker_refusal(jobs.HERMES_HOME)
+        if refusal:
+            logger.info("cron-plus legacy ticker not started: %s", refusal)
+            _TICKER_STARTED = True
+            return
+        unavailable = fire_mode.provider_mode_unavailable_reason(jobs.HERMES_HOME)
+        if unavailable:
+            logger.error("cron-plus: %s", unavailable)
+
         try:
             interval = int(os.environ.get("CRON_PLUS_TICK_INTERVAL_S", "60"))
         except ValueError:

@@ -35,6 +35,11 @@ try:
 except ImportError:
     import run_records  # type: ignore[import]
 
+try:
+    from . import fire_mode  # type: ignore[import]
+except ImportError:
+    import fire_mode  # type: ignore[import]
+
 logger = logging.getLogger(__name__)
 
 HERMES_HOME = Path(os.environ.get("HERMES_HOME", str(Path.home() / ".hermes")))
@@ -406,6 +411,27 @@ def _spawn_job_subprocess(job: dict) -> subprocess.Popen | None:
 
 
 def tick() -> dict:
+    """Run one legacy tick unless provider mode owns this home (see fire_mode).
+
+    The configuration guard refuses while ``cron.provider`` is ``cron-plus`` on a runtime with
+    the provider seam. The owner lock refuses while a provider holds it, which covers a process
+    that read an older config.yaml.
+    """
+    refusal = fire_mode.legacy_ticker_refusal(HERMES_HOME)
+    if refusal:
+        logger.debug("cron-plus tick refused: %s", refusal)
+        return {"due": 0, "spawned": 0, "skipped_running": 0, "errors": 0,
+                "skipped_provider_mode": refusal}
+    with fire_mode.legacy_tick_share(CRON_PLUS_HOME) as shared:
+        if not shared:
+            reason = "the cron-plus provider holds the fire-owner lock on this home"
+            logger.debug("cron-plus tick refused: %s", reason)
+            return {"due": 0, "spawned": 0, "skipped_running": 0, "errors": 0,
+                    "skipped_provider_mode": reason}
+        return _tick_owned()
+
+
+def _tick_owned() -> dict:
     """Run one scheduler tick. Returns a summary dict.
 
     - Acquires file lock (one tick at a time globally)
