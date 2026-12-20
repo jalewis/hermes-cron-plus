@@ -15,8 +15,9 @@ import yaml
 logger = logging.getLogger("cron-plus.model-slots")
 
 
-def _runtime_config() -> dict:
-    path = Path(os.environ.get("HERMES_HOME", "/opt/data")) / "config.yaml"
+def _runtime_config(hermes_home: Path | None = None) -> dict:
+    home = Path(hermes_home) if hermes_home is not None else Path(os.environ.get("HERMES_HOME", "/opt/data"))
+    path = home / "config.yaml"
     try:
         value = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
     except (OSError, yaml.YAMLError):
@@ -24,11 +25,19 @@ def _runtime_config() -> dict:
     return value if isinstance(value, dict) else {}
 
 
-def model_identity(job: dict) -> str | None:
-    """Resolve the concrete inference endpoint shared by this agent job."""
+def runtime_config(hermes_home: Path) -> dict:
+    """The config.yaml mapping of ``hermes_home`` (empty when unreadable)."""
+    return _runtime_config(hermes_home)
+
+
+def model_identity(job: dict, config: dict | None = None) -> str | None:
+    """Resolve the concrete inference endpoint shared by this agent job.
+
+    ``config`` is the Hermes config.yaml mapping; ``None`` reads it from ``$HERMES_HOME``.
+    """
     if job.get("no_agent") is True:
         return None
-    configured = _runtime_config().get("model") or {}
+    configured = (config if config is not None else _runtime_config()).get("model") or {}
     configured = configured if isinstance(configured, dict) else {}
     provider = str(job.get("provider") or configured.get("provider") or "default")
     base_url = str(job.get("base_url") or configured.get("base_url") or "default")
@@ -134,6 +143,49 @@ def model_slot_wait_seconds(job: dict) -> float:
     return value
 
 
+def slot_lock_path(root: Path, identity: str, index: int) -> Path:
+    """The flock file for slot ``index`` of ``identity``; both cron-plus modes use these files."""
+    digest = hashlib.sha256(identity.encode()).hexdigest()[:24]
+    return Path(root) / f"{digest}.{index}.lock"
+
+
+def try_acquire_slot(job: dict, *, root: Path, config: dict | None = None,
+                     concurrency: int | None = None):
+    """Take a free slot for ``job`` without waiting: ``(handle, slot_number)``, or ``None``.
+
+    ``None`` means every slot of the job's model identity is held, by this process or by a
+    legacy runner subprocess, which locks the same files. A job without a model identity
+    (``no_agent``) needs no slot and gets ``(None, 0)``. Release the handle with
+    :func:`release_slot`.
+    """
+    identity = model_identity(job, config)
+    if identity is None:
+        return None, 0
+    limit = max(1, int(concurrency)) if concurrency is not None else model_concurrency(job)
+    root = Path(root)
+    root.mkdir(parents=True, exist_ok=True)
+    for index in range(limit):
+        candidate = slot_lock_path(root, identity, index).open("a+")
+        try:
+            fcntl.flock(candidate.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            candidate.close()
+            continue
+        logger.info("acquired model slot: identity=%s slot=%d/%d", identity, index + 1, limit)
+        return candidate, index + 1
+    return None
+
+
+def release_slot(handle) -> None:
+    """Release a handle returned by :func:`try_acquire_slot`; ``None`` is a no-op."""
+    if handle is None:
+        return
+    try:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    finally:
+        handle.close()
+
+
 @contextmanager
 def model_slot(job: dict):
     """Serialize agent jobs sharing one provider/endpoint/model identity."""
@@ -144,7 +196,6 @@ def model_slot(job: dict):
         return
     root = Path(os.environ.get("HERMES_HOME", "/opt/data")) / "cron-plus" / "model-slots"
     root.mkdir(parents=True, exist_ok=True)
-    digest = hashlib.sha256(identity.encode()).hexdigest()[:24]
     limit = model_concurrency(job)
     wait_limit = model_slot_wait_seconds(job)
     started = time.monotonic()
@@ -154,8 +205,7 @@ def model_slot(job: dict):
     slot = None
     while handle is None:
         for index in range(limit):
-            path = root / f"{digest}.{index}.lock"
-            candidate = path.open("a+")
+            candidate = slot_lock_path(root, identity, index).open("a+")
             try:
                 fcntl.flock(candidate.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
