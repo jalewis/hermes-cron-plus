@@ -179,6 +179,42 @@ def test_inert_when_cron_provider_is_unset(home):
     assert fire_mode.legacy_ticker_refusal(home) is None, "the legacy ticker must keep running"
 
 
+def test_general_loader_loads_it_when_cron_provider_is_unset(home, monkeypatch):
+    """The legacy deployment shape: ``plugins.enabled: [cron-plus]`` and no ``cron.provider``.
+
+    Hermes 1.0 guesses a manifest's kind from ``__init__.py`` text when ``plugin.yaml`` names none,
+    and this ``__init__`` mentions the cron provider contract, so without an explicit
+    ``kind: standalone`` the general loader filed cron-plus as ``exclusive`` and skipped it: the
+    ticker never started while ``hermes plugins list`` still said "enabled" (v0.3.0 on Hermes 1.0.7).
+    """
+    from hermes_cli.plugins import get_plugin_manager
+
+    _write_config(home, None, "plugins:\n  enabled:\n    - cron-plus\n")
+    real_start = threading.Thread.start
+    tickers = []
+
+    def start(thread):  # the loader's own threads run; only the ticker is recorded, never started
+        if thread.name == "cron-plus-ticker":
+            tickers.append(thread)
+            return None
+        return real_start(thread)
+
+    monkeypatch.setattr(threading.Thread, "start", start)
+    manager = get_plugin_manager()
+    manager.discover_and_load(force=True)
+    loaded = manager._plugins.get("cron-plus")
+    assert loaded is not None, f"cron-plus not discovered: {sorted(manager._plugins)}"
+    assert loaded.error is None, f"general loader skipped cron-plus: {loaded.error}"
+    assert loaded.manifest.kind == "standalone"
+    assert loaded.module is not None, "cron-plus was discovered but never imported"
+    assert len(tickers) == 1, "the legacy ticker did not start under the general loader"
+
+
+def test_provider_discovery_still_finds_it_with_the_explicit_kind():
+    from plugins.cron_providers import _is_cron_provider_dir
+    assert _is_cron_provider_dir(_REPO), "an explicit kind must not hide cron-plus from provider mode"
+
+
 def test_unavailable_inside_the_plugin_host(provider, monkeypatch):
     monkeypatch.setenv("HERMES_PLUGIN_HOST_PROCESS", "1")
     assert provider.is_available() is False

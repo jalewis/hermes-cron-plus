@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.3.1
+
+- **The runner loads on Hermes 1.0 again.** `plugin.yaml` now declares `kind: standalone`. Hermes 1.0 guesses the kind of a manifest that names none from the text of `__init__.py`; v0.3.0's mentions of the cron provider contract made it `exclusive`, so with `plugins.enabled: [cron-plus]` and no `cron.provider` the general loader skipped the plugin and the runner ticker never started, while `hermes plugins list` still showed it enabled. Provider mode (`cron.provider: cron-plus`) is unchanged: its discovery does not read the manifest kind. A new test runs Hermes' own loader in that configuration.
+
 ## v0.3.0
 
 - **Agent jobs on Hermes 0.22 and later.** Hermes 0.22+ submits every agent cron job to the gateway by job id, and the gateway looks the id up in its own store, where cron-plus jobs do not exist. The runner now calls `run_job(run_in_process=True)` when the runtime offers that option, and otherwise fails agent jobs with `HermesRunModeUnsupported` instead of handing them to a gateway that cannot run them. Runtimes before 0.22 are called exactly as before. Stock Hermes 1.0 has no `run_in_process`: use provider mode below.
