@@ -12,6 +12,13 @@ import pytest
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_REPO_ROOT))
 
+# Provider-mode integration tests (test_provider_mode.py) import a real Hermes. Put the checkout
+# named by CRON_PLUS_HERMES_SRC ahead of site-packages, so an installed (possibly patched) Hermes
+# cannot shadow it; that module refuses to run against any other copy.
+_HERMES_SRC = os.environ.get("CRON_PLUS_HERMES_SRC")
+if _HERMES_SRC:
+    sys.path.insert(1, str(Path(_HERMES_SRC).resolve()))
+
 
 @pytest.fixture
 def temp_hermes_home(tmp_path, monkeypatch):

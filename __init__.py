@@ -20,6 +20,15 @@ Lifecycle:
 - We spawn a daemon ticker thread that wakes every N seconds, reads
   jobs.json, fires due jobs as subprocesses, returns immediately
 - Daemon thread is GC'd when the gateway process exits
+
+Provider mode (Hermes 1.0+, ``cron.provider: cron-plus``):
+- The same directory is also a Hermes cron scheduler provider. Hermes'
+  ``plugins/cron_providers`` discovery imports it and calls ``register(ctx)``
+  with a collector that has ``register_cron_scheduler``; this module then
+  registers ``provider.CronPlusScheduler`` (a ``CronScheduler``) and returns
+  without starting the legacy ticker. See provider.py and fire_mode.py.
+- While provider mode is configured on a runtime with the seam, the legacy
+  ticker does not start (fire_mode.legacy_ticker_refusal).
 """
 from __future__ import annotations
 
@@ -135,6 +144,14 @@ def register(ctx) -> None:
     breakage from upstream rename/removal of cron.scheduler internals
     surfaces immediately rather than at first job execution.
     """
+    if hasattr(ctx, "register_cron_scheduler"):
+        # Hermes 1.0+ cron provider discovery (plugins/cron_providers) collects the scheduler
+        # provider through this call; on 1.0.7 the regular PluginContext has no such method. This
+        # load must not start the legacy ticker: it runs wherever providers are listed or loaded.
+        from .provider import build_provider
+        ctx.register_cron_scheduler(build_provider())
+        return
+
     incompatibility = _check_hermes_compatibility()
     if incompatibility:
         logger.error("cron-plus DISABLED: %s", incompatibility)
