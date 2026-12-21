@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.3.2
+
+- **A run receipt can no longer credit one write to several items.** A lane whose output contract declares `item_writes: own-page` (each selection key is the page the item creates or updates) now has every accepted write checked against its own item: the write must be that item's page, or the write path's sharded rewrite of it, and a page claimed by two items is an error for both. Before, one real write copied across a batch verified every item in it; a live receipt recorded five accepted concept pages when only one was written. A refuted item is not verified and is retried. Lanes without the declaration are unchanged: a lane keyed by source still credits one page to every source it cites. (okengine#1202)
+
 ## v0.3.1
 
 - **The runner loads on Hermes 1.0 again.** `plugin.yaml` now declares `kind: standalone`. Hermes 1.0 guesses the kind of a manifest that names none from the text of `__init__.py`; v0.3.0's mentions of the cron provider contract made it `exclusive`, so with `plugins.enabled: [cron-plus]` and no `cron.provider` the general loader skipped the plugin and the runner ticker never started, while `hermes plugins list` still showed it enabled. Provider mode (`cron.provider: cron-plus`) is unchanged: its discovery does not read the manifest kind. A new test runs Hermes' own loader in that configuration.

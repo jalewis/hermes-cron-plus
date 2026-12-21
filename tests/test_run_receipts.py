@@ -1032,3 +1032,108 @@ def test_zero_call_entity_skip_requires_full_current_evidence(tmp_path, case):
     assert ledger.exists() is allowed
     if allowed:
         assert json.loads(ledger.read_text())[key]["disposition"] == "skipped"
+
+
+# okengine#1202 -- an accepted write must belong to its own item in an `item_writes: own-page` lane.
+
+def _own_page_job():
+    return {**job(), "output_contract": {"item_writes": "own-page"}}
+
+
+def _page(wiki, rel, text):
+    path = wiki / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    return "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _concept(key, write_rel, sha):
+    return {"key": key, "disposition": "accepted",
+            "writes": [{"path": f"wiki/{write_rel}", "sha256": sha}]}
+
+
+def test_one_write_copied_across_a_batch_verifies_no_item(tmp_path):
+    """The live okcti receipt 2026-12-20_12-01: five accepted concepts, one written page.
+
+    Only `owa` was written that run; the other four items copied its write record. Before the fix
+    the receipt was valid and all five were verified and recorded as completed.
+    """
+    keys = ["concepts/o/w/owa", "concepts/f/o/fortiweb", "concepts/f/a/fake-job-interview",
+            "concepts/g/e/gemini-titanium", "concepts/o/p/operation-dystopia"]
+    sha = _page(tmp_path, "concepts/o/w/owa.md", "OWA concept page body")
+    items = [_concept(k, "concepts/o/w/owa.md", sha) for k in keys]
+
+    value = r.validate(receipt(items, keys), selection(keys), _own_page_job(), tmp_path)
+
+    assert not value["valid"] and value["state"] == "failed"
+    assert value["verified"] == []
+    for key in keys[1:]:
+        assert any(e.startswith(f"{key}: accepted write belongs to another page") for e in
+                   value["errors"]), (key, value["errors"])
+    assert any(e.startswith("concepts/o/w/owa: accepted write is also claimed by:")
+               for e in value["errors"]), value["errors"]
+
+
+def test_one_item_one_page_receipt_still_verifies(tmp_path):
+    keys = ["concepts/o/w/owa", "concepts/f/o/fortiweb"]
+    items = [_concept(k, f"{k}.md", _page(tmp_path, f"{k}.md", f"body of {k}")) for k in keys]
+
+    value = r.validate(receipt(items, keys), selection(keys), _own_page_job(), tmp_path)
+
+    assert value["valid"] and value["state"] == "succeeded", value["errors"]
+    assert value["verified"] == keys
+
+
+def test_sharded_rewrite_of_the_items_own_key_still_verifies(tmp_path):
+    """The model asks for the flat path; the write path shards it. That is still the item's page."""
+    keys = ["concepts/tuxbot-v3"]
+    sha = _page(tmp_path, "concepts/t/u/tuxbot-v3.md", "tuxbot concept body")
+    items = [_concept("concepts/tuxbot-v3", "concepts/tuxbot-v3.md", sha)]
+
+    value = r.validate(receipt(items, keys), selection(keys), _own_page_job(), tmp_path)
+
+    assert value["valid"], value["errors"]
+    assert value["verified"] == keys
+    assert value["reconciliation"][0]["classification"] == "receipt-path-sharded"
+
+
+def test_own_page_lane_rejects_an_extra_page_and_keeps_honest_items(tmp_path):
+    keys = ["concepts/a/m/amsi-bypass", "concepts/e/t/etw-evasion"]
+    own = _page(tmp_path, "concepts/a/m/amsi-bypass.md", "amsi body")
+    other = _page(tmp_path, "concepts/p/r/prompt-injection.md", "an unselected page")
+    items = [_concept(keys[0], "concepts/a/m/amsi-bypass.md", own),
+             _concept(keys[1], "concepts/p/r/prompt-injection.md", other)]
+
+    value = r.validate(receipt(items, keys), selection(keys), _own_page_job(), tmp_path)
+
+    assert not value["valid"]
+    assert value["verified"] == ["concepts/a/m/amsi-bypass"]
+    assert any(e.startswith("concepts/e/t/etw-evasion: accepted write belongs to another page")
+               for e in value["errors"])
+
+
+def test_lanes_without_the_declaration_may_still_share_a_write(tmp_path):
+    """Source-keyed lanes legitimately credit one entity page to every source it cites
+    (2,212 items across the fleet's stored receipts). Without `item_writes: own-page`
+    nothing changes."""
+    keys = ["sources/2026/07/03/s0", "sources/2026/07/03/s1"]
+    sha = _page(tmp_path, "entities/e/example-acme.md", "cites both sources")
+    items = [_concept(k, "entities/e/example-acme.md", sha) for k in keys]
+
+    value = r.validate(receipt(items, keys), selection(keys), job(), tmp_path)
+
+    assert value["valid"] and value["verified"] == keys, value["errors"]
+
+
+@pytest.mark.parametrize("key, rel, owned", [
+    ("concepts/o/w/owa", "concepts/o/w/owa.md", True),
+    ("concepts/o/w/owa", "wiki/concepts/o/w/owa", True),
+    ("concepts/owa", "concepts/o/w/owa.md", True),
+    ("concepts/o/w/owa|rev-3", "concepts/o/w/owa.md", True),
+    ("concepts/o/w/owa", "concepts/o/w/owa-2.md", False),
+    ("concepts/o/w/owa", "entities/o/w/owa.md", False),
+    ("owa", "concepts/o/w/owa.md", False),
+    ("concepts/o/w/owa", "owa.md", False),
+])
+def test_owns_page(key, rel, owned):
+    assert r._owns_page(key, rel) is owned

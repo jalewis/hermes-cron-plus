@@ -1,5 +1,5 @@
 name: cron-plus
-version: 0.3.1
+version: 0.3.2
 # Explicit: Hermes 1.0 files a manifest without `kind` as `exclusive` when __init__.py mentions the
 # cron provider contract, and its general loader then never loads it (no runner ticker).
 kind: standalone

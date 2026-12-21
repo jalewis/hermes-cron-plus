@@ -334,8 +334,11 @@ def _telemetry_paths(job: dict) -> set[str] | None:
     return {w["path"].removeprefix("wiki/") for w in writes}
 
 
-def _readback(item: dict, wiki: Path, telemetry: set[str] | None = None
-              ) -> tuple[list[str], list[dict]]:
+def _readback(item: dict, wiki: Path, telemetry: set[str] | None = None,
+              resolved_paths: list[str] | None = None) -> tuple[list[str], list[dict]]:
+    """Read back an accepted item's writes. `resolved_paths`, when given, collects the
+    wiki-relative path each write resolved to (after shard resolution), for the ownership
+    check in `validate`."""
     errors = []
     reconciliation = []
     paths = item.get("writes") or []
@@ -393,6 +396,8 @@ def _readback(item: dict, wiki: Path, telemetry: set[str] | None = None
                 errors.append(
                     f"accepted write not performed by this run: {write['path']}")
                 continue
+        if resolved_paths is not None:
+            resolved_paths.append(str(target.relative_to(wiki.resolve())))
         actual = "sha256:" + hashlib.sha256(target.read_bytes()).hexdigest()
         if write.get("sha256") != actual:
             errors.append(f"accepted write hash mismatch: {write['path']}")
@@ -422,6 +427,45 @@ def _effect_readback(item: dict, job: dict, wiki: Path) -> list[str]:
     return ["accepted item has no writes"]
 
 
+def _owns_page(key: str, rel: str) -> bool:
+    """Whether the wiki-relative page `rel` is the page the selection key `key` names.
+
+    okengine#1202. For a lane whose contract declares `item_writes: own-page`, each selection key
+    IS the page the item creates or updates (`concepts/o/w/owa`). A write owns the item when it is
+    that page, or the write path's sharded rewrite of it: same namespace, same file name
+    (`concepts/owa` claimed, `concepts/o/w/owa.md` written). Anything else belongs to some other
+    page, however the receipt files it.
+    """
+    want = _key_path(key).removesuffix(".md")
+    got = rel.removeprefix("wiki/").removesuffix(".md")
+    if got == want:
+        return True
+    want_parts, got_parts = Path(want).parts, Path(got).parts
+    return (len(want_parts) > 1 and len(got_parts) > 1 and want_parts[0] == got_parts[0]
+            and want_parts[-1] == got_parts[-1])
+
+
+def _ownership_errors(owned: dict[str, list[str]]) -> dict[str, list[str]]:
+    """okengine#1202: in an `item_writes: own-page` lane, every accepted write must be the
+    item's own page, and no page may be claimed by two items. One real write copied across
+    a batch otherwise verifies every item in it (live: five accepted concepts, one page)."""
+    claims: dict[str, list[str]] = {}
+    for key, paths in owned.items():
+        for rel in dict.fromkeys(paths):
+            claims.setdefault(rel, []).append(key)
+    out: dict[str, list[str]] = {}
+    for key, paths in owned.items():
+        for rel in dict.fromkeys(paths):
+            if not _owns_page(key, rel):
+                out.setdefault(key, []).append(
+                    f"accepted write belongs to another page, not this item: {rel}")
+            if len(claims[rel]) > 1:
+                others = ", ".join(k for k in claims[rel] if k != key)
+                out.setdefault(key, []).append(
+                    f"accepted write is also claimed by: {others}: {rel}")
+    return out
+
+
 def validate(receipt: dict, selection: dict, job: dict, wiki: Path) -> dict:
     errors = []
     reconciliation = []
@@ -446,6 +490,8 @@ def validate(receipt: dict, selection: dict, job: dict, wiki: Path) -> dict:
     by_key = {}
     verified = []
     duplicate_keys = set()
+    own_page = (job.get("output_contract") or {}).get("item_writes") == "own-page"
+    owned: dict[str, list[str]] = {}
     for item in items:
         if not isinstance(item, dict) or not isinstance(item.get("key"), str):
             errors.append("each item must contain a key")
@@ -464,14 +510,24 @@ def validate(receipt: dict, selection: dict, job: dict, wiki: Path) -> dict:
         if disposition in WRITE_DISPOSITIONS:
             writes = item.get("writes") or []
             if writes:
-                readback, observed = _readback(item, wiki, telemetry)
+                resolved: list[str] = []
+                readback, observed = _readback(item, wiki, telemetry, resolved)
                 reconciliation.extend({"key": key, **entry} for entry in observed)
+                if own_page and disposition == "accepted":
+                    owned.setdefault(key, []).extend(resolved)
             else:
                 readback = _effect_readback(item, job, wiki)
             errors.extend(f"{key}: {e}" for e in readback)
         if (identity_valid and len(errors) == item_error_count
                 and disposition in TERMINAL):
             verified.append(key)
+    # Ownership needs the whole batch (a page claimed twice is an error for both items), so it is
+    # checked after every item has been read back, and it withdraws verification it refutes.
+    if own_page:
+        refuted = _ownership_errors(owned)
+        for key, problems in refuted.items():
+            errors.extend(f"{key}: {problem}" for problem in problems)
+        verified = [key for key in verified if key not in refuted]
     missing = [key for key in selected if key not in by_key]
     extra = [key for key in by_key if key not in set(selected)]
     if missing:
