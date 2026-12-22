@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import unicodedata
 from pathlib import Path
 
 TERMINAL = {"accepted", "merged", "updated", "rejected-out-of-scope",
@@ -427,14 +428,26 @@ def _effect_readback(item: dict, job: dict, wiki: Path) -> list[str]:
     return ["accepted item has no writes"]
 
 
+def _own_page_lane(job: dict) -> bool:
+    """Whether the lane's contract says each selection key is the page its item writes."""
+    return (job.get("output_contract") or {}).get("item_writes") == "own-page"
+
+
+def _page_name(name: str) -> str:
+    """A file name as the write path spells it: `windows_forensics` is written `windows-forensics`.
+    A name with no ASCII letters or digits has no such spelling and stays as it is."""
+    ascii_name = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode("ascii")
+    return re.sub(r"[^a-z0-9]+", "-", ascii_name.lower()).strip("-") or name
+
+
 def _owns_page(key: str, rel: str) -> bool:
     """Whether the wiki-relative page `rel` is the page the selection key `key` names.
 
     okengine#1202. For a lane whose contract declares `item_writes: own-page`, each selection key
     IS the page the item creates or updates (`concepts/o/w/owa`). A write owns the item when it is
     that page, or the write path's sharded rewrite of it: same namespace, same file name
-    (`concepts/owa` claimed, `concepts/o/w/owa.md` written). Anything else belongs to some other
-    page, however the receipt files it.
+    (`concepts/owa` claimed, `concepts/o/w/owa.md` written), with the name compared as the write
+    path spells it. Anything else belongs to some other page, however the receipt files it.
     """
     want = _key_path(key).removesuffix(".md")
     got = rel.removeprefix("wiki/").removesuffix(".md")
@@ -442,7 +455,7 @@ def _owns_page(key: str, rel: str) -> bool:
         return True
     want_parts, got_parts = Path(want).parts, Path(got).parts
     return (len(want_parts) > 1 and len(got_parts) > 1 and want_parts[0] == got_parts[0]
-            and want_parts[-1] == got_parts[-1])
+            and _page_name(want_parts[-1]) == _page_name(got_parts[-1]))
 
 
 def _ownership_errors(owned: dict[str, list[str]]) -> dict[str, list[str]]:
@@ -490,7 +503,7 @@ def validate(receipt: dict, selection: dict, job: dict, wiki: Path) -> dict:
     by_key = {}
     verified = []
     duplicate_keys = set()
-    own_page = (job.get("output_contract") or {}).get("item_writes") == "own-page"
+    own_page = _own_page_lane(job)
     owned: dict[str, list[str]] = {}
     for item in items:
         if not isinstance(item, dict) or not isinstance(item.get("key"), str):
@@ -606,8 +619,13 @@ def _attribution_refs(key: str) -> tuple[str, ...]:
 
 
 def _attribute_writes(selected: list[str], records: dict[str, dict],
-                      wiki: Path) -> dict[str, list[dict]]:
+                      wiki: Path, own_page: bool = False) -> dict[str, list[dict]]:
     """Map each written page to the selected input(s) it cites.
+
+    In an `item_writes: own-page` lane a citation proves nothing (concept pages link to each
+    other), so a page counts only for the input whose own page it is, an exact path before a
+    respelled one. Crediting it to the inputs it mentions built receipts the ownership check in
+    `validate` then refused, failing runs that had written their pages (okengine#1202).
 
     A page citing two selected sources is evidence for both — it is deliberately not a
     partition. A page citing none stays unattributed and is simply not claimed.
@@ -616,6 +634,12 @@ def _attribute_writes(selected: list[str], records: dict[str, dict],
     paths = {key: _key_path(key) for key in selected}
     out: dict[str, list[dict]] = {key: [] for key in selected}
     for rel, record in records.items():
+        if own_page:
+            exact = [k for k, path in paths.items()
+                     if path.removesuffix(".md") == rel.removesuffix(".md")]
+            for key in exact or [k for k in selected if _owns_page(k, rel)]:
+                out[key].append(record)
+            continue
         # PATH IDENTITY first — an update-in-place lane writes the very page it selected, so the
         # write needs no citation to be attributable and the file need not even be read.
         identity = [k for k, path in paths.items() if path == rel]
@@ -723,9 +747,10 @@ def synthesize_receipt(job: dict, selection: dict, wiki: Path) -> dict | None:
     if not records:
         return None
 
-    attributed = _attribute_writes(selected, records, wiki)
+    own_page = _own_page_lane(job)
+    attributed = _attribute_writes(selected, records, wiki, own_page)
     if not any(attributed.values()):
-        if len(selected) != 1:
+        if own_page or len(selected) != 1:
             return {
                 "api": 1,
                 "run_id": "telemetry",
@@ -746,7 +771,8 @@ def synthesize_receipt(job: dict, selection: dict, wiki: Path) -> dict | None:
             }
         # ONE selected input and writes that cite nothing: attribution is not needed, because
         # there is only one thing they could belong to. This is the sole case where claiming
-        # without an edge is a fact rather than a guess.
+        # without an edge is a fact rather than a guess. (Not in an own-page lane: there the write
+        # must BE the input's page, so an unrelated page leaves the input deferred.)
         attributed = {selected[0]: list(records.values())}
 
     items = []

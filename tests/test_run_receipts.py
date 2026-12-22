@@ -1134,6 +1134,93 @@ def test_lanes_without_the_declaration_may_still_share_a_write(tmp_path):
     ("concepts/o/w/owa", "entities/o/w/owa.md", False),
     ("owa", "concepts/o/w/owa.md", False),
     ("concepts/o/w/owa", "owa.md", False),
+    ("concepts/w/i/windows_forensics", "concepts/w/i/windows-forensics.md", True),
+    ("concepts/Windows Forensics", "concepts/w/i/windows-forensics.md", True),
+    ("concepts/w/i/windowsforensics", "concepts/w/i/windows-forensics.md", False),
+    ("concepts/w/i/windows_forensics", "entities/w/i/windows-forensics.md", False),
+    ("concepts/\u6f0f\u6d1e", "concepts/\u653b\u51fb.md", False),
+    ("concepts/\u6f0f\u6d1e", "concepts/x/\u6f0f\u6d1e.md", True),
 ])
 def test_owns_page(key, rel, owned):
     assert r._owns_page(key, rel) is owned
+
+
+# okengine#1202 follow-up -- the runner's own attribution must obey the own-page rule it is checked against.
+
+def _verify(tmp_path, keys, writes, response="", lane=_own_page_job):
+    """Run `verify_response` with the writes the run executed and the model's final text."""
+    manifest = tmp_path / "selected.json"
+    manifest.write_text(json.dumps(selection(keys)))
+    value = {**lane(), "selection_manifest": str(manifest), "_okengine_executed_tool_calls": 3,
+             "_okengine_executed_writes": [{"path": w, "operation": "created"} for w in writes]}
+    got, result = r.verify_response(value, response, tmp_path)
+    return {i["key"]: i["disposition"] for i in got["items"]}, result
+
+
+def test_synthesized_receipt_credits_only_the_items_own_page(tmp_path):
+    """Live okcti run 2026-12-21_02-02: the one page written links to the other selected concepts, so
+    text matching credited it to all of them and the own-page rule then failed the whole run."""
+    keys = ["concepts/p/r/prompt-injection", "concepts/a/i/ai-agents", "concepts/j/a/jailbreak"]
+    _page(tmp_path, "concepts/p/r/prompt-injection.md", f"See [[{keys[1]}]], [[{keys[2]}]], {keys[0]}.")
+
+    got, result = _verify(tmp_path, keys, ["concepts/p/r/prompt-injection.md"])
+
+    assert result["valid"], result["errors"]
+    assert got == {keys[0]: "accepted", keys[1]: "deferred-for-review", keys[2]: "deferred-for-review"}
+    assert result["retry"] == keys[1:]
+
+
+def test_a_copied_write_receipt_is_repaired_to_the_page_really_written(tmp_path):
+    keys = ["concepts/o/w/owa", "concepts/f/o/fortiweb"]
+    sha = _page(tmp_path, "concepts/o/w/owa.md", "OWA body naming concepts/f/o/fortiweb")
+    copied = receipt([_concept(k, "concepts/o/w/owa.md", sha) for k in keys], keys)
+
+    got, result = _verify(tmp_path, keys, ["concepts/o/w/owa.md"],
+                          "```okengine-receipt\n" + json.dumps(copied) + "\n```")
+
+    assert result["valid"] and result["receipt_source"] == "evidence-repaired-invalid-receipt"
+    assert got == {keys[0]: "accepted", keys[1]: "deferred-for-review"}
+    assert result["retry"] == [keys[1]]
+
+
+def test_a_respelled_slug_is_still_the_items_page(tmp_path):
+    """Live okcti run 2026-12-22_14-04: key `windows_forensics`, page written `windows-forensics.md`."""
+    keys = ["concepts/w/i/windows_forensics", "concepts/o/w/owa"]
+    items = [_concept(keys[0], "concepts/w/i/windows-forensics.md",
+                      _page(tmp_path, "concepts/w/i/windows-forensics.md", "forensics")),
+             _concept(keys[1], "concepts/o/w/owa.md", _page(tmp_path, "concepts/o/w/owa.md", "owa"))]
+
+    value = r.validate(receipt(items, keys), selection(keys), _own_page_job(), tmp_path)
+
+    assert value["valid"] and value["verified"] == keys, value["errors"]
+
+
+def test_two_spellings_cannot_both_claim_one_page(tmp_path):
+    keys = ["concepts/w/i/windows_forensics", "concepts/w/i/windows-forensics"]
+    sha = _page(tmp_path, "concepts/w/i/windows-forensics.md", "forensics")
+    items = [_concept(k, "concepts/w/i/windows-forensics.md", sha) for k in keys]
+
+    assert not r.validate(receipt(items, keys), selection(keys), _own_page_job(), tmp_path)["valid"]
+    got, result = _verify(tmp_path, keys, ["concepts/w/i/windows-forensics.md"])
+    assert result["valid"], result["errors"]
+    assert got == {keys[0]: "deferred-for-review", keys[1]: "accepted"}, "the exact page wins"
+
+
+def test_a_single_selected_item_is_not_credited_with_another_page(tmp_path):
+    """Elsewhere one selected input owns every write; here the write must still be its own page."""
+    key = "concepts/f/o/fortiweb"
+    _page(tmp_path, "concepts/o/w/owa.md", f"mentions {key}")
+
+    got, result = _verify(tmp_path, [key], ["concepts/o/w/owa.md"])
+
+    assert result["valid"] and got == {key: "deferred-for-review"}
+    assert result["retry"] == [key]
+
+
+def test_text_attribution_is_unchanged_without_the_declaration(tmp_path):
+    keys = ["sources/2026/07/03/s0", "sources/2026/07/03/s1"]
+    _page(tmp_path, "entities/e/acme.md", " ".join(keys))
+
+    got, result = _verify(tmp_path, keys, ["entities/e/acme.md"], lane=job)
+
+    assert result["valid"] and got == dict.fromkeys(keys, "accepted"), result["errors"]

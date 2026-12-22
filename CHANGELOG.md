@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.3.3
+
+- **Own-page lanes no longer fail runs that wrote their own pages.** When a model's receipt is missing or invalid, the runner builds one from the recorded writes. In an `item_writes: own-page` lane it credited a page to every selected item the page mentioned, and v0.3.2's ownership check then refused the receipt and failed the run. The runner now credits a page only to the item whose page it is; the other items are deferred and offered again. Page names are compared as the write path spells them, so the key `windows_forensics` owns `windows-forensics.md`. Lanes without the declaration are unchanged. (okengine#1202)
+
 ## v0.3.2
 
 - **A run receipt can no longer credit one write to several items.** A lane whose output contract declares `item_writes: own-page` (each selection key is the page the item creates or updates) now has every accepted write checked against its own item: the write must be that item's page, or the write path's sharded rewrite of it, and a page claimed by two items is an error for both. Before, one real write copied across a batch verified every item in it; a live receipt recorded five accepted concept pages when only one was written. A refuted item is not verified and is retried. Lanes without the declaration are unchanged: a lane keyed by source still credits one page to every source it cites. (okengine#1202)
